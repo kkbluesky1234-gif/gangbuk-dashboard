@@ -1429,6 +1429,7 @@ function renderSiteDetail() {
       <button class="dtab" data-tab="journal">일지 <span class="dtab-count dtab-journal-count">0</span></button>
       <button class="dtab" data-tab="notice">공고</button>
       <button class="dtab" data-tab="contact">접촉현황</button>
+      <button class="dtab" data-tab="rival">타사활동</button>
     </div>
 
     <div class="dtab-panel" data-panel="overview">
@@ -1501,6 +1502,7 @@ function renderSiteDetail() {
     </div>
 
     <div class="dtab-panel hidden" data-panel="contact"></div>
+    <div class="dtab-panel hidden" data-panel="rival"></div>
   `;
   renderSalesPanel(site);
   renderProgressPanel(site);
@@ -1524,6 +1526,7 @@ function renderSiteDetail() {
         renderContactTab(site);
       } else {
         document.body.classList.remove("contact-fullscreen");
+        if (tabBtn.dataset.tab === "rival" && typeof renderRivalTab === "function") renderRivalTab(site);
       }
     });
   });
