@@ -278,11 +278,13 @@ def gemini_models():
         names = []
 
     def rank(n):
-        # 일반 flash(빠르고 정확) → flash-lite → pro 순. 같은 등급이면 최신(이름 큰 것) 먼저
-        if "flash" in n and "lite" not in n: g = 0
-        elif "flash" in n: g = 1
-        elif "pro" in n: g = 2
-        else: g = 3
+        # 무료 등급에서 잘 되는 순서: flash-latest → 일반 flash → flash-lite → omni → pro. 같은 등급이면 최신 먼저
+        if "flash-latest" in n: g = 0
+        elif "omni" in n: g = 3
+        elif "flash" in n and "lite" not in n: g = 1
+        elif "flash" in n: g = 2
+        elif "pro" in n: g = 4
+        else: g = 5
         return (g, 1 if ("preview" in n or "exp" in n) else 0)
     names.sort(key=lambda n: n, reverse=True)
     names.sort(key=rank)
@@ -291,24 +293,31 @@ def gemini_models():
     return _model_cache
 
 
+_bad_models = set()   # 무료 한도가 없는 모델(429)은 이번 실행 동안 다시 시도하지 않음
+
+
 def call_ai(prompt):
     body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
     last = ""
-    models = gemini_models()[:5]
+    models = [m for m in gemini_models() if m not in _bad_models][:10]
     if not models:
         raise RuntimeError("사용할 수 있는 Gemini 모델이 없습니다. API 키를 확인해 주세요.")
     for model in models:
-        for attempt in range(2):
+        r = None
+        for wait in (0, 20, 40):            # 503(사용자 많음)은 잠시 기다렸다 최대 3번 시도
+            if wait: time.sleep(wait)
             r = requests.post(f"{GEMINI_BASE}/{model}:generateContent", timeout=180,
                               headers={"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"}, json=body)
-            if r.status_code == 429 and attempt == 0:
-                time.sleep(30)   # 무료 등급 분당 한도 — 잠시 쉬고 한 번 더
-                continue
-            break
+            if r.status_code not in (500, 503): break
+        if r.status_code == 429:
+            _bad_models.add(model)
+            log(f"  {model.replace('models/', '')}: 무료 한도 없음/초과 → 다른 모델 사용")
+            last = f"{model} 429"
+            continue
         if r.status_code >= 300:
-            last = f"{model} {r.status_code}: {r.text[:200]}"
-            log("  AI 호출 실패 → 다른 모델로 재시도:", last)
+            last = f"{model} {r.status_code}: {r.text[:150]}"
+            log(f"  {model.replace('models/', '')}: 응답 실패({r.status_code}) → 다른 모델 사용")
             continue
         if _model_cache and _model_cache[0] != model:
             _model_cache.remove(model); _model_cache.insert(0, model)   # 성공한 모델을 다음부터 먼저 사용
@@ -318,6 +327,7 @@ def call_ai(prompt):
         if not m:
             last = "응답에서 JSON을 찾지 못함: " + text[:200]
             continue
+        log(f"  사용 모델: {model.replace('models/', '')}")
         time.sleep(5)   # 무료 등급 분당 한도 여유
         return json.loads(m.group(0))
     raise RuntimeError("Gemini 호출 실패 — " + last)
@@ -357,7 +367,7 @@ def main():
     doc = fs_get("dashboard/sites_v1") or {}
     sites = [s for s in (doc.get("sites") or []) if s.get("pipelineStage") in TARGET_STAGES and s.get("name")]
     log(f"대상 현장 {len(sites)}곳 ({', '.join(TARGET_STAGES)})")
-    log("AI 모델 후보:", ", ".join(m.replace("models/", "") for m in gemini_models()[:5]) or "없음")
+    log("AI 모델 후보:", ", ".join(m.replace("models/", "") for m in gemini_models()[:10]) or "없음")
 
     prev_doc = fs_get(RESULT_DOC) or {}
     try: prev = json.loads(prev_doc.get("data") or "{}").get("sites", {})
@@ -377,6 +387,7 @@ def main():
                 log(f"  기사 변화 없음 ({len(arts)}건) → 이전 결과 유지")
                 result[sid] = {**old, "name": name}
                 continue
+            log(f"  관련 기사 {len(arts)}건 수집")
             companies = judge(name, arts) if arts else []
             log(f"  기사 {len(arts)}건 → 활동 타사: {', '.join(c['company'] for c in companies) or '없음'}")
             result[sid] = {"name": name, "checkedAt": now.isoformat(timespec="seconds"),
