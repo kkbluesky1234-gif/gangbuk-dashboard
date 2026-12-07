@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v2";
+const ALLSITES_VERSION = "2026-12-07 v3";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -184,6 +184,7 @@ function renderAllSitesPanel() {
     <div class="as-legend">
       <span>점 색깔 = 진행단계</span>
       <span><i class="ours"></i>우리 현장(굵은 테두리)</span>
+      <span>확대하면 구역도·이름표가 보여요 (구역도는 서울만)</span>
     </div>` : `<p class="as-empty">아직 등록된 전체사업지 목록이 없습니다.${isAdmin ? "<br>아래 <b>양식 받기</b>로 엑셀을 채워 <b>엑셀 올리기</b>를 눌러 주세요." : "<br>관리자가 목록을 올리면 표시됩니다."}</p>`}
     ${missing.length ? `<p class="as-warn" title="${esc(missing.join(", "))}">위치를 찾지 못한 사업지 ${missing.length}곳 (마우스를 올리면 이름이 보입니다. 엑셀에 주소나 위도·경도를 넣어 다시 올려 주세요)</p>` : ""}
     <div class="as-foot">
@@ -220,25 +221,90 @@ function renderAllSitesPanel() {
 function asClearLayer() {
   allSitesLayer.forEach(o => o.setMap(null));
   allSitesLayer = [];
+  _asPolys.forEach(p => p.setMap(null));
+  _asPolys = [];
   if (allSitesPopup) { allSitesPopup.setMap(null); allSitesPopup = null; }
 }
 
-function renderAllSitesMarkers(fit) {
+// ---- 서울 정비구역 경계(seoul-zones.geojson)에서 사업지 위치가 들어가는 구역 찾기 ----
+let _asZones = null, _asZonesPromise = null;
+function asLoadZones() {
+  if (_asZones) return Promise.resolve(_asZones);
+  if (_asZonesPromise) return _asZonesPromise;
+  _asZonesPromise = fetch("seoul-zones.geojson").then(r => r.json()).then(gj => {
+    _asZones = [];
+    (gj.features || []).forEach(f => {
+      const g = f.geometry || {};
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+      polys.forEach(poly => {
+        const ring = poly[0] || [];
+        if (ring.length < 3) return;
+        let a = 180, b = 90, c = -180, d = -90;
+        ring.forEach(([x, y]) => { if (x < a) a = x; if (x > c) c = x; if (y < b) b = y; if (y > d) d = y; });
+        _asZones.push({ ring, box: [a, b, c, d], area: Number(f.properties?.area_m2) || (c - a) * (d - b) * 1e10 });
+      });
+    });
+    return _asZones;
+  }).catch(e => { console.warn("정비구역 경계 불러오기 실패", e); _asZones = []; return _asZones; });
+  return _asZonesPromise;
+}
+function asInRing(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+// 위치가 들어가는 구역 중 가장 작은 것 (큰 촉진지구 안의 개별 구역을 고르기 위해)
+function asFindZone(lat, lng) {
+  if (!_asZones) return null;
+  let best = null;
+  for (const z of _asZones) {
+    const [a, b, c, d] = z.box;
+    if (lng < a || lng > c || lat < b || lat > d) continue;
+    if (z.area > 3e6) continue;   // 300만㎡ 넘는 큰 지구 경계는 제외
+    if (asInRing(lng, lat, z.ring) && (!best || z.area < best.area)) best = z;
+  }
+  return best;
+}
+
+let _asPolys = [];   // 구역도 (가까이 볼 때만 표시)
+async function renderAllSitesMarkers(fit) {
   if (typeof map === "undefined" || !map) return;
   asClearLayer();
   const ours = new Set((typeof sites !== "undefined" ? sites : []).map(s => asNorm(s.name)));
   const list = asFiltered();
   const bounds = new kakao.maps.LatLngBounds();
+  if (list.some(s => s.province === "서울특별시")) await asLoadZones();
+  if (!allSitesOn) return;
 
   list.forEach(s => {
     const pos = new kakao.maps.LatLng(s.lat, s.lng);
     bounds.extend(pos);
     const y = asYearOf(s);
+    const color = asStageColor(s.stage);
+    const isOurs = ours.has(asNorm(s.name));
+
+    // 구역도
+    const zone = s.province === "서울특별시" ? asFindZone(s.lat, s.lng) : null;
+    if (zone) {
+      const poly = new kakao.maps.Polygon({
+        path: zone.ring.map(([x, yy]) => new kakao.maps.LatLng(yy, x)),
+        strokeWeight: isOurs ? 3 : 1.5, strokeColor: color, strokeOpacity: 0.9,
+        fillColor: color, fillOpacity: 0.16, zIndex: 0,
+      });
+      kakao.maps.event.addListener(poly, "click", () => showAllSitePopup(s, pos));
+      _asPolys.push(poly);
+    }
+
+    // 이름표 (가까이: 이름 + 단계 상자 / 멀리: 점)
     const el = document.createElement("div");
-    el.className = "as-pin" + (ours.has(asNorm(s.name)) ? " ours" : "");
-    el.innerHTML = `<i style="background:${asStageColor(s.stage)}"></i><span>${esc(s.name)}${y ? ` <em>${String(y).slice(2)}년</em>` : ""}</span>`;
+    el.className = "as-pin" + (isOurs ? " ours" : "");
+    el.innerHTML = `<i style="background:${color}"></i>
+      <div class="as-tag"><b style="background:${color}">${esc(s.name)}${y ? ` <em>${String(y).slice(2)}년</em>` : ""}</b><small>${esc(asStageKey(s.stage) === "기타" ? (s.stage || "-") : asStageKey(s.stage))}</small></div>`;
     el.addEventListener("click", ev => { ev.stopPropagation(); showAllSitePopup(s, pos); });
-    const ov = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0, yAnchor: 0.5, zIndex: 1 });
+    const ov = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0.5, yAnchor: 0.5, zIndex: 1 });
     ov.setMap(map);
     allSitesLayer.push(ov);
   });
@@ -246,10 +312,12 @@ function renderAllSitesMarkers(fit) {
   if (fit && list.length) map.setBounds(bounds, 40, 40, 40, 40);
 }
 
-// 멀리서 볼 때는 점만, 가까이(레벨 7 이하)에서는 이름까지
+// 멀리서 볼 때는 점만, 가까이(레벨 6 이하)에서는 구역도와 이름표
 function asUpdateLabelZoom() {
-  if (!map) return;
-  document.body.classList.toggle("as-zoom-far", map.getLevel() > 7);
+  if (typeof map === "undefined" || !map) return;
+  const far = map.getLevel() > 6;
+  document.body.classList.toggle("as-zoom-far", far);
+  _asPolys.forEach(p => p.setMap(!far && allSitesOn ? map : null));
 }
 (function waitMapForZoom() {
   if (typeof map !== "undefined" && map && kakao?.maps?.event) {
@@ -393,15 +461,19 @@ function asInjectStyle() {
     .as-admin .as-up{background:var(--navy-900);color:#fff;border-color:var(--navy-900);}
     .as-progress{margin-top:8px;padding:6px 8px;background:#eef3ff;border-radius:6px;color:var(--accent);font-weight:700;}
     .as-ver{margin-top:6px;font-size:10px;color:var(--slate-300);text-align:right;}
-    .as-pin{display:flex;align-items:center;gap:4px;cursor:pointer;transform:translateX(-5px);}
-    .as-pin i{width:10px;height:10px;border-radius:50%;border:1.5px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.25);flex:0 0 auto;}
-    .as-pin.ours i{width:12px;height:12px;border:2.5px solid #1e293b;}
-    .as-pin span{background:rgba(255,255,255,.92);border:1px solid var(--slate-300);border-radius:4px;padding:1px 5px;font-size:11px;
-      font-weight:700;color:var(--navy-950);white-space:nowrap;}
-    .as-pin span em{font-style:normal;color:var(--slate-500);font-weight:600;}
+    .as-pin{position:relative;cursor:pointer;display:flex;flex-direction:column;align-items:center;}
+    .as-pin > i{display:none;width:10px;height:10px;border-radius:50%;border:1.5px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.25);}
+    .as-pin.ours > i{width:12px;height:12px;border:2.5px solid #1e293b;}
+    .as-tag{display:flex;flex-direction:column;align-items:center;border-radius:5px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.25);
+      font-family:inherit;white-space:nowrap;}
+    .as-tag b{color:#fff;font-size:12px;font-weight:800;padding:3px 8px;width:100%;text-align:center;box-sizing:border-box;}
+    .as-tag b em{font-style:normal;font-weight:600;opacity:.85;font-size:10.5px;}
+    .as-tag small{background:#fff;color:#1e293b;font-size:11px;font-weight:600;padding:2px 8px;width:100%;text-align:center;box-sizing:border-box;}
+    .as-pin.ours .as-tag{outline:2.5px solid #1e293b;}
     .as-pin:hover{z-index:10;}
-    body.as-zoom-far .as-pin span{display:none;}
-    body.as-zoom-far .as-pin:hover span{display:inline;}
+    body.as-zoom-far .as-pin > i{display:block;}
+    body.as-zoom-far .as-pin .as-tag{display:none;position:absolute;bottom:14px;}
+    body.as-zoom-far .as-pin:hover .as-tag{display:flex;}
     .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
     .as-pop-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;}
     .as-pop-head b{font-size:13.5px;color:var(--navy-950);}
