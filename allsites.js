@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v9";
+const ALLSITES_VERSION = "2026-12-07 v10";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -184,6 +184,12 @@ function renderAllSitesPanel() {
   ];
   const missing = (allSitesMeta.missing || []);
   const upd = (allSitesMeta.updatedAt || "").slice(0, 10);
+  const ls = allSitesMeta.lastSync;
+  const syncLine = allSitesMeta.syncedAt ? `<details class="as-sync"><summary>자동 갱신 ${esc(allSitesMeta.syncedAt.slice(0, 10))} · 단계 변경 ${ls?.changes?.length || 0} · 신규 ${ls?.added?.length || 0} · 착공 제외 ${ls?.dropped?.length || 0}</summary>
+      ${(ls?.changes || []).slice(0, 40).map(c => `<div>🔄 ${esc(c.name)} : ${esc(c.from || "-")} → <b>${esc(c.to)}</b></div>`).join("")}
+      ${(ls?.added || []).slice(0, 40).map(n => `<div>🆕 ${esc(n)}</div>`).join("")}
+      ${(ls?.dropped || []).slice(0, 40).map(n => `<div>🏗 ${esc(n)} (착공)</div>`).join("")}
+    </details>` : "";
 
   panel.innerHTML = `
     <div class="as-head">
@@ -213,6 +219,7 @@ function renderAllSitesPanel() {
       <span><i class="ours"></i>우리 현장(굵은 테두리)</span>
       <span>확대하면 구역도·이름표가 보여요 (점선 = 위치로 추정한 구역)</span>
     </div>` : `<p class="as-empty">아직 등록된 전체사업지 목록이 없습니다.${isAdmin ? "<br>아래 <b>양식 받기</b>로 엑셀을 채워 <b>엑셀 올리기</b>를 눌러 주세요." : "<br>관리자가 목록을 올리면 표시됩니다."}</p>`}
+    ${syncLine}
     ${missing.length ? `<p class="as-warn" title="${esc(missing.join(", "))}">위치를 찾지 못한 사업지 ${missing.length}곳 (마우스를 올리면 이름이 보입니다. 엑셀에 주소나 위도·경도를 넣어 다시 올려 주세요)</p>` : ""}
     <div class="as-foot">
       ${upd ? `<span>목록 갱신 ${esc(upd)}</span>` : "<span></span>"}
@@ -461,6 +468,7 @@ function showAllSitePopup(s, pos, zone) {
       <em style="background:${color}">${esc(asStageKey(s.stage) === "기타" ? (s.stage || "단계 미상") : asStageKey(s.stage))}</em>
       ${s.bizType ? `<em class="lt">${esc(s.bizType)}</em>` : ""}
       ${s.jaechok ? `<em class="lt">재정비촉진지구</em>` : ""}
+      ${s.isNew ? `<em style="background:#db2777">신규 ${esc(s.isNew)}</em>` : ""}
       ${zone ? "" : `<em class="lt warn">구역도 없음</em>`}
     </div>
     <h5>사업 정보</h5>
@@ -681,6 +689,9 @@ function asInjectStyle() {
     .as-cluster span{background:#1f2937;color:#fff;font-size:13px;font-weight:800;padding:2px 8px;width:100%;text-align:center;box-sizing:border-box;}
     .as-cluster:hover{transform:scale(1.06);}
     .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
+    .as-sync{margin:6px 0;font-size:11px;color:#334155;background:#f0fdf4;border-radius:6px;padding:6px 8px;}
+    .as-sync summary{cursor:pointer;font-weight:700;color:#15803d;}
+    .as-sync div{padding:2px 0;}
     .as-info{position:absolute;top:16px;right:200px;z-index:30;width:340px;max-height:calc(100% - 90px);overflow:auto;background:#fff;
       border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:14px 16px;font-size:12.5px;color:#1e293b;}
     .as-info-head{display:flex;justify-content:space-between;gap:8px;}
