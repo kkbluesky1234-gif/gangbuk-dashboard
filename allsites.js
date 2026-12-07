@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v8";
+const ALLSITES_VERSION = "2026-12-07 v9";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -17,6 +17,16 @@ const ALLSITES_COLUMNS = [
   ["zoneYearText", "구역지정연도"], ["orderYearText", "시공사선정예정연도"],
   ["builder", "선정시공사"], ["units", "세대수"], ["address", "주소"],
   ["lat", "위도"], ["lng", "경도"], ["note", "비고"],
+  ["method", "사업방법"], ["jaechok", "재정비촉진지구"], ["oldHouseholds", "기존가구수"],
+  ["saleUnits", "분양세대"], ["rentUnits", "임대세대"],
+  ["dZone", "구역지정일"], ["dCommittee", "추진위승인일"], ["dUnion", "조합설립인가일"], ["dReview", "건축심의일"],
+  ["dPermit", "사업시행인가일"], ["dMgmt", "관리처분인가일"], ["dMove", "이주시작일"], ["dStart", "착공일"],
+];
+// 진행현황 타임라인 (단계 이름, 날짜 칸, 진행단계 값)
+const ALLSITES_TIMELINE = [
+  ["구역지정", "dZone", "구역지정"], ["추진위원회 승인", "dCommittee", "추진위"], ["조합설립인가", "dUnion", "조합설립"],
+  ["건축심의", "dReview", "건축심의"], ["사업시행인가", "dPermit", "사업시행인가"], ["관리처분인가", "dMgmt", "관리처분인가"],
+  ["이주", "dMove", "이주"], ["착공", "dStart", "착공"],
 ];
 const ALLSITES_BASIS = { order: "시공사 선정 예정", zone: "구역 지정" };
 const ALLSITES_YEAR_COLORS = ["#dc2626", "#ea580c", "#16a34a", "#2563eb", "#7c3aed"]; // 2027, 2028, 2029, 2030, 2031~
@@ -125,6 +135,7 @@ async function toggleAllSites() {
   if (!allSitesOn) {
     asClearLayer();
     document.getElementById("allSitesPanel")?.remove();
+    document.getElementById("asInfo")?.remove();
     renderMarkers();   // 우리 현장 다시 표시
     return;
   }
@@ -430,28 +441,59 @@ function asUpdateLabelZoom() {
 })();
 
 function showAllSitePopup(s, pos, zone) {
-  if (allSitesPopup) allSitesPopup.setMap(null);
-  const row = (k, v) => v ? `<tr><th>${k}</th><td>${esc(v)}</td></tr>` : "";
-  const el = document.createElement("div");
-  el.className = "as-pop";
+  if (allSitesPopup) { allSitesPopup.setMap(null); allSitesPopup = null; }
+  const wrap = document.getElementById("mapWrap");
+  let el = document.getElementById("asInfo");
+  if (!el) { el = document.createElement("div"); el.id = "asInfo"; el.className = "as-info"; wrap.appendChild(el); }
+  const row = (k, v) => v ? `<tr><th>${k}</th><td>${v}</td></tr>` : "";
+  const num = v => (v === "" || v == null) ? "" : Number(v).toLocaleString("ko-KR");
+  const color = asStageColor(s.stage);
+  const units = s.units ? `${num(s.units)}세대` + (s.saleUnits || s.rentUnits ? ` <small>(분양 ${num(s.saleUnits) || "-"} · 임대 ${num(s.rentUnits) || "-"})</small>` : "") : "";
+  const curIdx = ALLSITES_TIMELINE.findIndex(t => asStageKey(s.stage) === t[2] || String(s.stage || "").includes(t[2]));
+  const hasDates = ALLSITES_TIMELINE.some(t => s[t[1]]);
+  const q = encodeURIComponent([s.district, s.name.replace(/\(.*?\)/g, "")].filter(Boolean).join(" "));
   el.innerHTML = `
-    <div class="as-pop-head"><b>${esc(s.name)}</b><button>✕</button></div>
+    <div class="as-info-head">
+      <div><b>${esc(s.name)}</b><span>${esc([s.province, s.district, s.dong].filter(Boolean).join(" "))}</span></div>
+      <button class="as-info-x" title="닫기">✕</button>
+    </div>
+    <div class="as-info-badges">
+      <em style="background:${color}">${esc(asStageKey(s.stage) === "기타" ? (s.stage || "단계 미상") : asStageKey(s.stage))}</em>
+      ${s.bizType ? `<em class="lt">${esc(s.bizType)}</em>` : ""}
+      ${s.jaechok ? `<em class="lt">재정비촉진지구</em>` : ""}
+      ${zone ? "" : `<em class="lt warn">구역도 없음</em>`}
+    </div>
+    <h5>사업 정보</h5>
     <table>
-      ${row("위치", [s.province, s.district, s.dong].filter(Boolean).join(" "))}
-      ${row("사업유형", s.bizType)}
-      ${row("진행단계", s.stage)}
-      ${row("구역지정", s.zoneYearText || (s.zoneYear ? s.zoneYear + "년" : ""))}
-      ${row("시공사선정", s.orderYearText || (s.orderYear ? s.orderYear + "년" : ""))}
-      ${row("선정시공사", s.builder)}
-      ${row("세대수", s.units)}
-      ${row("주소", s.address)}
-      ${row("비고", s.note)}
+      ${row("사업방법", esc(s.method))}
+      ${row("공급세대", units)}
+      ${row("기존가구수", s.oldHouseholds ? num(s.oldHouseholds) + "가구" : "")}
+      ${row("구역면적", zone && zone.area && zone.area < 3e6 ? `${num(Math.round(zone.area))}㎡ <small>(${num(Math.round(zone.area / 3.3058))}평, 경계 기준)</small>` : "")}
+      ${row("선정시공사", esc(s.builder))}
+      ${row("시공사선정 예정", esc(s.orderYearText || (s.orderYear ? s.orderYear + "년" : "")))}
+      ${row("주소", esc(s.address))}
+      ${row("비고", esc(s.note))}
     </table>
-    ${isAdmin ? `<div class="as-pop-act"></div>` : ""}`;
-  el.querySelector("button").addEventListener("click", () => { allSitesPopup.setMap(null); allSitesPopup = null; });
+    <h5>진행현황</h5>
+    ${hasDates || curIdx >= 0 ? `<ol class="as-tl">
+      ${ALLSITES_TIMELINE.map(([label, key], i) => {
+        const done = !!s[key] || (curIdx >= 0 && i < curIdx);
+        const cur = i === curIdx;
+        return `<li class="${cur ? "cur" : done ? "done" : ""}"><i></i><span>${label}</span><time>${esc(s[key] || (cur ? "진행 중" : ""))}</time></li>`;
+      }).join("")}
+    </ol>` : `<p class="as-hint">진행 날짜 정보가 없습니다.</p>`}
+    ${!hasDates && s.province !== "서울특별시" ? `<p class="as-hint">경기·인천은 공공데이터에 단계별 날짜가 없어 현재 단계만 표시돼요.</p>` : ""}
+    <h5>고시·공고 / 뉴스</h5>
+    <div class="as-links">
+      <a href="https://search.naver.com/search.naver?where=news&sort=1&query=${q}" target="_blank" rel="noopener noreferrer">📰 최신 뉴스</a>
+      <a href="https://search.naver.com/search.naver?query=${q}%20%EA%B3%A0%EC%8B%9C" target="_blank" rel="noopener noreferrer">📋 고시·공고 검색</a>
+      <a href="https://www.eum.go.kr/web/gs/gv/gvGosiList.jsp" target="_blank" rel="noopener noreferrer">🗺 토지이음 고시정보</a>
+      ${s.province === "서울특별시" ? `<a href="https://cleanup.seoul.go.kr/" target="_blank" rel="noopener noreferrer">🏢 정비사업 정보몽땅</a>` : ""}
+    </div>
+    ${isAdmin ? `<div class="as-pop-act"></div>` : ""}
+    <p class="as-info-src">출처: 서울시 정비사업 추진현황·국토교통부 도시정비사업 통합 데이터 (공공데이터, 참고용)</p>`;
+  el.querySelector(".as-info-x").addEventListener("click", () => el.remove());
   asRenderPopupActions(el.querySelector(".as-pop-act"), s, zone);
-  allSitesPopup = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0.5, yAnchor: 1.12, zIndex: 50 });
-  allSitesPopup.setMap(map);
 }
 
 // ---- 팝업 버튼: 내 현장으로 추가 / 내 현장에 구역도 넣기 / 내 현장 열기 ----
@@ -523,7 +565,11 @@ async function uploadAllSitesExcel(file) {
 
   const list = rows.map(r => {
     const s = {};
-    ALLSITES_COLUMNS.forEach(([k, label]) => { s[k] = String(r[label] ?? "").trim(); });
+    ALLSITES_COLUMNS.forEach(([k, label]) => {
+      let v = r[label] ?? "";
+      if (k.startsWith("d") && typeof v === "number" && v > 20000) v = new Date(Math.round((v - 25569) * 86400000)).toISOString().slice(0, 10);
+      s[k] = String(v).trim();
+    });
     if (!s.name || s.name.startsWith("예시)")) return null;
     s.zoneYear = asParseYear(r["구역지정연도"]);
     s.orderYear = asParseYear(r["시공사선정예정연도"]);
@@ -635,6 +681,36 @@ function asInjectStyle() {
     .as-cluster span{background:#1f2937;color:#fff;font-size:13px;font-weight:800;padding:2px 8px;width:100%;text-align:center;box-sizing:border-box;}
     .as-cluster:hover{transform:scale(1.06);}
     .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
+    .as-info{position:absolute;top:16px;right:200px;z-index:30;width:340px;max-height:calc(100% - 90px);overflow:auto;background:#fff;
+      border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:14px 16px;font-size:12.5px;color:#1e293b;}
+    .as-info-head{display:flex;justify-content:space-between;gap:8px;}
+    .as-info-head b{display:block;font-size:16px;color:var(--navy-950);}
+    .as-info-head span{font-size:11.5px;color:var(--slate-500);}
+    .as-info-x{border:none;background:none;cursor:pointer;color:var(--slate-500);font-size:14px;align-self:flex-start;}
+    .as-info-badges{display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 4px;}
+    .as-info-badges em{font-style:normal;color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 9px;}
+    .as-info-badges em.lt{background:var(--slate-100);color:#334155;}
+    .as-info-badges em.warn{background:#fffbeb;color:#b45309;}
+    .as-info h5{margin:14px 0 6px;font-size:12.5px;color:var(--navy-950);border-bottom:1px solid var(--slate-100);padding-bottom:4px;}
+    .as-info table{border-collapse:collapse;width:100%;}
+    .as-info th{text-align:left;color:var(--slate-500);font-weight:600;padding:4px 10px 4px 0;white-space:nowrap;vertical-align:top;width:92px;}
+    .as-info td{padding:4px 0;word-break:keep-all;}
+    .as-info td small{color:var(--slate-500);}
+    .as-tl{list-style:none;margin:0;padding:0 0 0 4px;}
+    .as-tl li{position:relative;display:flex;align-items:center;gap:8px;padding:4px 0 4px 16px;color:var(--slate-300);}
+    .as-tl li::before{content:"";position:absolute;left:4px;top:0;bottom:0;width:2px;background:var(--slate-100);}
+    .as-tl li:first-child::before{top:50%;} .as-tl li:last-child::before{bottom:50%;}
+    .as-tl li i{position:absolute;left:0;width:10px;height:10px;border-radius:50%;background:#e2e8f0;border:2px solid #fff;box-shadow:0 0 0 1px #cbd5e1;}
+    .as-tl li span{flex:1;font-weight:600;}
+    .as-tl li time{font-size:11.5px;}
+    .as-tl li.done{color:#334155;} .as-tl li.done i{background:#64748b;box-shadow:0 0 0 1px #64748b;}
+    .as-tl li.cur{color:var(--navy-950);} .as-tl li.cur span{font-weight:800;}
+    .as-tl li.cur i{background:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,.25);}
+    .as-tl li.cur time{color:#dc2626;font-weight:700;}
+    .as-links{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
+    .as-links a{display:block;border:1px solid var(--slate-300);border-radius:6px;padding:6px 8px;color:var(--navy-950);text-decoration:none;font-size:11.5px;font-weight:600;}
+    .as-links a:hover{background:#eef3ff;border-color:var(--accent);}
+    .as-info-src{margin:10px 0 0;font-size:10px;color:var(--slate-300);}
     .as-pop-act{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--slate-100);}
     .as-pop-act button{border:none;background:var(--navy-900);color:#fff;border-radius:6px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit;}
     .as-pop-act button.as-act-open{background:#fff;color:var(--navy-900);border:1px solid var(--slate-300);}
