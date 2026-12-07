@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v6";
+const ALLSITES_VERSION = "2026-12-07 v8";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -200,7 +200,7 @@ function renderAllSitesPanel() {
     <div class="as-legend">
       <span>점 색깔 = 진행단계</span>
       <span><i class="ours"></i>우리 현장(굵은 테두리)</span>
-      <span>확대하면 구역도·이름표가 보여요</span>
+      <span>확대하면 구역도·이름표가 보여요 (점선 = 위치로 추정한 구역)</span>
     </div>` : `<p class="as-empty">아직 등록된 전체사업지 목록이 없습니다.${isAdmin ? "<br>아래 <b>양식 받기</b>로 엑셀을 채워 <b>엑셀 올리기</b>를 눌러 주세요." : "<br>관리자가 목록을 올리면 표시됩니다."}</p>`}
     ${missing.length ? `<p class="as-warn" title="${esc(missing.join(", "))}">위치를 찾지 못한 사업지 ${missing.length}곳 (마우스를 올리면 이름이 보입니다. 엑셀에 주소나 위도·경도를 넣어 다시 올려 주세요)</p>` : ""}
     <div class="as-foot">
@@ -260,7 +260,9 @@ function asLoadZones() {
       if (ring.length < 3) return;
       let a = 180, b = 90, c = -180, d = -90;
       ring.forEach(([x, y]) => { if (x < a) a = x; if (x > c) c = x; if (y < b) b = y; if (y > d) d = y; });
-      _asZones.push({ ring, box: [a, b, c, d], area: total || (c - a) * (d - b) * 1e10 });
+      const cx = ring.reduce((t, p) => t + p[0], 0) / ring.length, cy = ring.reduce((t, p) => t + p[1], 0) / ring.length;
+      _asZones.push({ ring, box: [a, b, c, d], area: total || (c - a) * (d - b) * 1e10, cx, cy,
+        nameN: asNorm(f.properties?.name || "") });
     });
   });
   const get = url => fetch(url).then(r => r.ok ? r.json() : { features: [] }).catch(() => ({ features: [] }));
@@ -292,6 +294,39 @@ function asFindZone(lat, lng) {
   return best;
 }
 
+// 점이 구역 안에 없을 때: ① 이름이 같은 구역(3km 이내) ② 가장 가까운 구역(400m 이내, 다른 사업지가 안 쓴 것)
+function asDistM(lat, lng, z) { return Math.hypot((z.cy - lat) * 111000, (z.cx - lng) * 88000); }
+// '수지1'이 '수지12'에 걸리지 않도록 숫자로 끝나면 뒤에 숫자가 이어지지 않는지 확인
+function asHasName(hay, needle) {
+  let i = hay.indexOf(needle);
+  while (i >= 0) {
+    const next = hay[i + needle.length] || "";
+    if (!(/\d$/.test(needle) && /\d/.test(next))) return true;
+    i = hay.indexOf(needle, i + 1);
+  }
+  return false;
+}
+function asGuessZone(s, used) {
+  if (!_asZones) return null;
+  const bare = asNorm(String(s.name || "").replace(/\(.*?\)/g, ""));
+  const inner = asNorm((String(s.name || "").match(/\((.*?)\)/) || [])[1] || "");
+  let best = null, bd = 1e9;
+  for (const z of _asZones) {
+    if (!z.nameN || z.area > 3e6) continue;
+    if ((bare.length >= 2 && !/^[\d\-]+$/.test(bare) && asHasName(z.nameN, bare)) || (inner.length >= 3 && asHasName(z.nameN, inner))) {
+      const d = asDistM(s.lat, s.lng, z);
+      if (d < 3000 && d < bd) { best = z; bd = d; }
+    }
+  }
+  if (best) return best;
+  for (const z of _asZones) {
+    if (z.area > 3e5 || used.has(z)) continue;
+    const d = asDistM(s.lat, s.lng, z);
+    if (d < 400 && d < bd) { best = z; bd = d; }
+  }
+  return best;
+}
+
 let _asPolys = [];   // 구역도 (가까이 볼 때만 표시)
 let _asClusters = [];   // 구·시별 개수 표시 (멀리 볼 때만 표시)
 
@@ -311,22 +346,34 @@ async function renderAllSitesMarkers(fit) {
   await asLoadZones();
   if (!allSitesOn) return;
 
+  // 구역 찾기: 먼저 점이 안에 들어가는 구역, 못 찾은 곳만 추정
+  const zoneOf = new Map(), used = new Set();
+  list.forEach(s => { const z = asFindZone(s.lat, s.lng); if (z) { zoneOf.set(s, { z, guess: false }); used.add(z); } });
   list.forEach(s => {
-    const pos = new kakao.maps.LatLng(s.lat, s.lng);
+    if (zoneOf.has(s)) return;
+    const z = asGuessZone(s, used);
+    if (z) { zoneOf.set(s, { z, guess: true }); used.add(z); }
+  });
+
+  list.forEach(s => {
+    const zinfo = zoneOf.get(s);
+    // 추정 구역이면 이름표를 구역 가운데로 옮긴다
+    const pos = zinfo && zinfo.guess ? new kakao.maps.LatLng(zinfo.z.cy, zinfo.z.cx) : new kakao.maps.LatLng(s.lat, s.lng);
     bounds.extend(pos);
     const y = asYearOf(s);
     const color = asStageColor(s.stage);
     const isOurs = ours.has(asNorm(s.name));
 
     // 구역도
-    const zone = asFindZone(s.lat, s.lng);
+    const zone = zinfo ? zinfo.z : null;
     if (zone) {
       const poly = new kakao.maps.Polygon({
         path: zone.ring.map(([x, yy]) => new kakao.maps.LatLng(yy, x)),
         strokeWeight: isOurs ? 4 : 2.5, strokeColor: color, strokeOpacity: 1,
-        fillColor: color, fillOpacity: 0.32, zIndex: 0,
+        strokeStyle: zinfo.guess ? "shortdash" : "solid",
+        fillColor: color, fillOpacity: zinfo.guess ? 0.2 : 0.32, zIndex: 0,
       });
-      kakao.maps.event.addListener(poly, "click", () => showAllSitePopup(s, pos));
+      kakao.maps.event.addListener(poly, "click", () => showAllSitePopup(s, pos, zone));
       _asPolys.push(poly);
     }
 
@@ -335,7 +382,7 @@ async function renderAllSitesMarkers(fit) {
     el.className = "as-pin" + (isOurs ? " ours" : "");
     el.innerHTML = `<i style="background:${color}"></i>
       <div class="as-tag"><b style="background:${color}">${esc(s.name)}${y ? ` <em>${String(y).slice(2)}년</em>` : ""}</b><small>${esc(asStageKey(s.stage) === "기타" ? (s.stage || "-") : asStageKey(s.stage))}</small></div>`;
-    el.addEventListener("click", ev => { ev.stopPropagation(); showAllSitePopup(s, pos); });
+    el.addEventListener("click", ev => { ev.stopPropagation(); showAllSitePopup(s, pos, zone); });
     const ov = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0.5, yAnchor: 0.5, zIndex: 1 });
     ov.setMap(map);
     allSitesLayer.push(ov);
@@ -382,7 +429,7 @@ function asUpdateLabelZoom() {
   } else setTimeout(waitMapForZoom, 800);
 })();
 
-function showAllSitePopup(s, pos) {
+function showAllSitePopup(s, pos, zone) {
   if (allSitesPopup) allSitesPopup.setMap(null);
   const row = (k, v) => v ? `<tr><th>${k}</th><td>${esc(v)}</td></tr>` : "";
   const el = document.createElement("div");
@@ -399,10 +446,60 @@ function showAllSitePopup(s, pos) {
       ${row("세대수", s.units)}
       ${row("주소", s.address)}
       ${row("비고", s.note)}
-    </table>`;
+    </table>
+    ${isAdmin ? `<div class="as-pop-act"></div>` : ""}`;
   el.querySelector("button").addEventListener("click", () => { allSitesPopup.setMap(null); allSitesPopup = null; });
+  asRenderPopupActions(el.querySelector(".as-pop-act"), s, zone);
   allSitesPopup = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0.5, yAnchor: 1.12, zIndex: 50 });
   allSitesPopup.setMap(map);
+}
+
+// ---- 팝업 버튼: 내 현장으로 추가 / 내 현장에 구역도 넣기 / 내 현장 열기 ----
+function asRenderPopupActions(box, s, zone) {
+  if (!box) return;
+  const mine = (typeof sites !== "undefined" ? sites : []).find(x => asNorm(x.name) === asNorm(s.name));
+  const ring = zone ? zone.ring.map(([x, y]) => [Number(y.toFixed(6)), Number(x.toFixed(6))]) : [];
+  const btn = (cls, label) => `<button class="${cls}">${label}</button>`;
+  if (mine) {
+    box.innerHTML = (ring.length > 2 && !(mine.boundary && mine.boundary.length > 2) ? btn("as-act-bnd", "내 현장에 구역도 넣기") : "") + btn("as-act-open", "내 현장 열기");
+  } else {
+    box.innerHTML = btn("as-act-add", "내 현장으로 추가") + (ring.length > 2 ? "" : `<small>구역도 없이 위치만 추가돼요</small>`);
+  }
+  box.querySelector(".as-act-add")?.addEventListener("click", () => {
+    if (!confirm(`'${s.name}'을(를) 내 현장(모니터링 단계)으로 추가할까요?` + (ring.length > 2 ? "\n구역도도 함께 들어갑니다." : ""))) return;
+    const site = {
+      id: uid(), labelOffset: { x: 0, y: -34 },
+      name: s.name, city: s.province || "", district: s.district || "", dong: s.dong || "", office: "",
+      pipelineStage: "모니터링", stage: s.stage || "", status: s.bizType || "", bizType: s.bizType || "",
+      newUnits: s.units || "", address: s.address || "", lat: s.lat, lng: s.lng,
+      boundary: ring.length > 2 ? ring : [],
+      note: "전체사업지에서 추가" + (s.note ? ` (${s.note})` : ""),
+      updatedAt: new Date().toISOString(),
+    };
+    sites.push(site);
+    persist();
+    asGoToMySite(site.id);
+  });
+  box.querySelector(".as-act-bnd")?.addEventListener("click", () => {
+    if (!confirm(`내 현장 '${mine.name}'에 이 구역도를 넣을까요?`)) return;
+    mine.boundary = ring; mine.updatedAt = new Date().toISOString();
+    persist();
+    asGoToMySite(mine.id);
+  });
+  box.querySelector(".as-act-open")?.addEventListener("click", () => asGoToMySite(mine.id));
+}
+// 전체사업지를 끄고 내 현장 화면에서 그 현장을 열어 구역도에 맞춰 확대
+function asGoToMySite(id) {
+  if (allSitesOn) toggleAllSites();
+  if (typeof refreshAll === "function") refreshAll();
+  openSiteDetail(id);
+  const site = sites.find(x => x.id === id);
+  if (site && map) {
+    const bb = new kakao.maps.LatLngBounds();
+    (site.boundary && site.boundary.length > 2 ? site.boundary : [[site.lat, site.lng]])
+      .forEach(([la, ln]) => bb.extend(new kakao.maps.LatLng(la, ln)));
+    setTimeout(() => map.setBounds(bb, 80, 80, 80, 80), 150);
+  }
 }
 
 // ---- 엑셀 양식 / 올리기 ----
@@ -538,6 +635,10 @@ function asInjectStyle() {
     .as-cluster span{background:#1f2937;color:#fff;font-size:13px;font-weight:800;padding:2px 8px;width:100%;text-align:center;box-sizing:border-box;}
     .as-cluster:hover{transform:scale(1.06);}
     .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
+    .as-pop-act{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--slate-100);}
+    .as-pop-act button{border:none;background:var(--navy-900);color:#fff;border-radius:6px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit;}
+    .as-pop-act button.as-act-open{background:#fff;color:var(--navy-900);border:1px solid var(--slate-300);}
+    .as-pop-act small{color:var(--slate-500);font-size:10.5px;}
     .as-pop-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;}
     .as-pop-head b{font-size:13.5px;color:var(--navy-950);}
     .as-pop-head button{border:none;background:none;cursor:pointer;color:var(--slate-500);}
