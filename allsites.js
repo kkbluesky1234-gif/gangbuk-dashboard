@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v3";
+const ALLSITES_VERSION = "2026-12-07 v4";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -104,6 +104,20 @@ async function saveAllSites() {
   if (document.getElementById("regionButtons")?.children.length) renderRegionButtons();
 })();
 
+// ---- 전체사업지를 켜면 우리 현장 표시(점·이름·구역)와 구 색칠을 끄고, 끄면 다시 그린다 ----
+function asHideOurLayers() {
+  if (typeof markerLayer !== "undefined") markerLayer.forEach(m => m.overlay && m.overlay.setMap(null));
+  if (typeof districtLayer !== "undefined") districtLayer.forEach(o => o.setMap(null));
+}
+(function hookRenderMarkers() {
+  if (typeof renderMarkers !== "function") return;
+  const orig = renderMarkers;
+  renderMarkers = function () {
+    if (allSitesOn) { asHideOurLayers(); return; }   // 전체사업지 보는 동안에는 우리 현장을 다시 그리지 않음
+    return orig.apply(this, arguments);
+  };
+})();
+
 async function toggleAllSites() {
   allSitesOn = !allSitesOn;
   asInjectStyle();
@@ -111,8 +125,10 @@ async function toggleAllSites() {
   if (!allSitesOn) {
     asClearLayer();
     document.getElementById("allSitesPanel")?.remove();
+    renderMarkers();   // 우리 현장 다시 표시
     return;
   }
+  asHideOurLayers();
   await loadAllSites();
   renderAllSitesPanel();
   renderAllSitesMarkers(true);
@@ -291,8 +307,8 @@ async function renderAllSitesMarkers(fit) {
     if (zone) {
       const poly = new kakao.maps.Polygon({
         path: zone.ring.map(([x, yy]) => new kakao.maps.LatLng(yy, x)),
-        strokeWeight: isOurs ? 3 : 1.5, strokeColor: color, strokeOpacity: 0.9,
-        fillColor: color, fillOpacity: 0.16, zIndex: 0,
+        strokeWeight: isOurs ? 4 : 2.5, strokeColor: color, strokeOpacity: 1,
+        fillColor: color, fillOpacity: 0.32, zIndex: 0,
       });
       kakao.maps.event.addListener(poly, "click", () => showAllSitePopup(s, pos));
       _asPolys.push(poly);
