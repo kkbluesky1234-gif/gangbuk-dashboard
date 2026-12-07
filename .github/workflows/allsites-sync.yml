@@ -1,0 +1,26 @@
+# 전체사업지 자동 갱신 — 매주 월요일 아침 8시 41분(한국시간)에 공공데이터를 받아 대시보드 목록을 최신화
+# 저장소 상단 Actions 탭 → "전체사업지 자동 갱신" → Run workflow 버튼으로 바로 실행할 수도 있음
+name: 전체사업지 자동 갱신
+
+on:
+  schedule:
+    - cron: "41 23 * * 0"   # UTC 일요일 23:41 = 한국시간 월요일 08:41
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: 갱신 실행
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+          KAKAO_REST_KEY: ${{ secrets.KAKAO_REST_KEY }}
+        run: python scripts/allsites_sync.py
