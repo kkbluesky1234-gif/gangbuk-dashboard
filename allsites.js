@@ -1,0 +1,414 @@
+/* =========================================================
+   전체사업지 — allsites.js
+   - 지도 오른쪽 아래 [전체 · 강서 · 강북 · 강남] 줄에 [전체사업지] 버튼을 붙인다.
+   - 누르면 우리 현장 외의 전체 정비사업지를 지도에 점으로 표시하고,
+     연도 기준(시공사 선정 예정 / 구역 지정)과 연도(2027년부터 …)로 골라 볼 수 있다.
+   - 목록은 관리자가 엑셀로 올린다 → Firebase "dashboard/allsites_v1"에 저장.
+     위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
+   app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
+   ========================================================= */
+const ALLSITES_VERSION = "2026-12-07 v2";
+const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
+
+// 엑셀 양식 머리글 (이 이름 그대로 읽는다)
+const ALLSITES_COLUMNS = [
+  ["name", "사업지명"], ["province", "시도"], ["district", "시군구"], ["dong", "동"],
+  ["bizType", "사업유형"], ["stage", "진행단계"],
+  ["zoneYearText", "구역지정연도"], ["orderYearText", "시공사선정예정연도"],
+  ["builder", "선정시공사"], ["units", "세대수"], ["address", "주소"],
+  ["lat", "위도"], ["lng", "경도"], ["note", "비고"],
+];
+const ALLSITES_BASIS = { order: "시공사 선정 예정", zone: "구역 지정" };
+const ALLSITES_YEAR_COLORS = ["#dc2626", "#ea580c", "#16a34a", "#2563eb", "#7c3aed"]; // 2027, 2028, 2029, 2030, 2031~
+// 진행단계 순서와 점 색깔 (재개발닷컴처럼 단계별로 보기)
+const ALLSITES_STAGES = [
+  ["구역지정", "#64748b"], ["추진위", "#0ea5e9"], ["조합설립", "#16a34a"], ["건축심의", "#84cc16"],
+  ["사업시행인가", "#f59e0b"], ["관리처분인가", "#dc2626"], ["사업시행자지정", "#7c3aed"],
+];
+function asStageKey(st) {
+  const s = String(st || "");
+  const hit = ALLSITES_STAGES.find(([k]) => s.includes(k.replace("인가", "")));
+  return hit ? hit[0] : "기타";
+}
+function asStageColor(st) { return (ALLSITES_STAGES.find(([k]) => k === asStageKey(st)) || [, "#94a3b8"])[1]; }
+
+let allSites = [];               // 불러온 전체 사업지
+let allSitesMeta = {};           // { updatedAt, total, missing:[이름…] }
+let allSitesOn = false;          // 버튼 켜짐 여부
+let allSitesBasis = "order";     // order | zone
+let allSitesYear = "all";        // from(2027~) | all | none(미정) | "2027" …
+let allSitesStage = "";          // "" = 전체 단계
+let allSitesLayer = [];
+let allSitesPopup = null;
+let _allSitesLoaded = false;
+
+// ---- 연도 읽기: "2027", "2027년", "27년", "2027.03", "2027 상반기" → 2027 ----
+function asParseYear(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  let m = s.match(/(20\d{2})/);
+  if (m) return Number(m[1]);
+  m = s.match(/^'?(\d{2})\s*년?/);
+  if (m) return 2000 + Number(m[1]);
+  if (typeof v === "number" && v > 30000 && v < 80000) {   // 엑셀 날짜 숫자
+    return new Date(Math.round((v - 25569) * 86400000)).getFullYear();
+  }
+  return null;
+}
+function asYearColor(y) {
+  if (!y) return "#94a3b8";
+  const i = Math.min(Math.max(y - ALLSITES_START_YEAR, 0), ALLSITES_YEAR_COLORS.length - 1);
+  return y < ALLSITES_START_YEAR ? "#64748b" : ALLSITES_YEAR_COLORS[i];
+}
+function asYearOf(s) { return allSitesBasis === "zone" ? s.zoneYear : s.orderYear; }
+function asNorm(n) { return String(n || "").replace(/\s|\(.*?\)|재개발|재건축|정비|사업|구역|지구|주택/g, ""); }
+
+// ---- 불러오기 / 저장 ----
+async function loadAllSites(force) {
+  if (_allSitesLoaded && !force) return;
+  try {
+    const snap = await db.collection("dashboard").doc("allsites_v1").get();
+    if (snap.exists) {
+      const d = JSON.parse(snap.data().data || "{}");
+      allSites = d.sites || [];
+      allSitesMeta = d.meta || {};
+    }
+    _allSitesLoaded = true;
+  } catch (e) {
+    console.warn("전체사업지 불러오기 실패", e);
+    alert("전체사업지 목록을 불러오지 못했습니다. 잠시 후 다시 눌러 주세요.");
+  }
+}
+async function saveAllSites() {
+  await db.collection("dashboard").doc("allsites_v1").set({
+    data: JSON.stringify({ sites: allSites, meta: allSitesMeta }),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+// ---- [전체사업지] 버튼 붙이기 (지역 버튼이 다시 그려질 때마다 같이 붙임) ----
+(function hookRegionButtons() {
+  if (typeof renderRegionButtons !== "function") return;
+  const orig = renderRegionButtons;
+  renderRegionButtons = function () {
+    orig.apply(this, arguments);
+    const box = document.getElementById("regionButtons");
+    if (!box || box.querySelector(".allsites-btn")) return;
+    const btn = document.createElement("button");
+    btn.className = "region-btn allsites-btn" + (allSitesOn ? " active" : "");
+    btn.textContent = "전체사업지";
+    btn.addEventListener("click", toggleAllSites);
+    box.appendChild(btn);
+  };
+  // 이미 그려져 있으면 한 번 더 그려서 버튼을 붙인다
+  if (document.getElementById("regionButtons")?.children.length) renderRegionButtons();
+})();
+
+async function toggleAllSites() {
+  allSitesOn = !allSitesOn;
+  asInjectStyle();
+  document.querySelectorAll(".allsites-btn").forEach(b => b.classList.toggle("active", allSitesOn));
+  if (!allSitesOn) {
+    asClearLayer();
+    document.getElementById("allSitesPanel")?.remove();
+    return;
+  }
+  await loadAllSites();
+  renderAllSitesPanel();
+  renderAllSitesMarkers(true);
+}
+
+// ---- 패널 (지도 왼쪽 아래) ----
+function asFiltered() {
+  return allSites.filter(s => {
+    if (s.lat == null || s.lng == null) return false;
+    if (allSitesStage && asStageKey(s.stage) !== allSitesStage) return false;
+    const y = asYearOf(s);
+    if (allSitesYear === "all") return true;
+    if (allSitesYear === "none") return !y;
+    if (allSitesYear === "from") return y && y >= ALLSITES_START_YEAR;
+    return y === Number(allSitesYear);
+  });
+}
+
+function renderAllSitesPanel() {
+  const wrap = document.getElementById("mapWrap");
+  if (!wrap) return;
+  let panel = document.getElementById("allSitesPanel");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "allSitesPanel";
+    panel.className = "as-panel";
+    wrap.appendChild(panel);
+  }
+
+  const years = [...new Set(allSites.map(asYearOf).filter(y => y && y >= ALLSITES_START_YEAR))].sort();
+  const stageOk = s => !allSitesStage || asStageKey(s.stage) === allSitesStage;
+  const hasYears = allSites.some(s => asYearOf(s));
+  const stageCnt = k => allSites.filter(s => s.lat != null && (!k || asStageKey(s.stage) === k)).length;
+  const cnt = key => allSites.filter(s => s.lat != null && stageOk(s) && (
+    key === "all" ? true : key === "none" ? !asYearOf(s) : key === "from" ? asYearOf(s) >= ALLSITES_START_YEAR : asYearOf(s) === Number(key)
+  )).length;
+  const chips = [
+    ["from", `${ALLSITES_START_YEAR}년부터`],
+    ...years.map(y => [String(y), `${y}`]),
+    ["none", "연도 미정"],
+    ["all", "전체"],
+  ];
+  const missing = (allSitesMeta.missing || []);
+  const upd = (allSitesMeta.updatedAt || "").slice(0, 10);
+
+  panel.innerHTML = `
+    <div class="as-head">
+      <b>전체사업지</b>
+      <span class="as-count">지도 표시 ${asFiltered().length}곳 / 전체 ${allSites.length}곳</span>
+      <button class="as-x" title="닫기">✕</button>
+    </div>
+    ${allSites.length ? `
+    <div class="as-lbl" style="margin-bottom:5px">진행단계</div>
+    <div class="as-chips">
+      <button data-stage="" class="${!allSitesStage ? "on" : ""}">전체 <em>${stageCnt("")}</em></button>
+      ${ALLSITES_STAGES.filter(([k]) => stageCnt(k)).map(([k, c]) => `<button data-stage="${k}" class="${allSitesStage === k ? "on" : ""}"><i style="background:${c}"></i>${k} <em>${stageCnt(k)}</em></button>`).join("")}
+    </div>
+    <div class="as-row">
+      <span class="as-lbl">연도 기준</span>
+      <div class="as-seg">
+        ${Object.entries(ALLSITES_BASIS).map(([k, v]) => `<button data-basis="${k}" class="${allSitesBasis === k ? "on" : ""}">${v}</button>`).join("")}
+      </div>
+    </div>
+    ${!hasYears ? `<p class="as-hint">아직 ${ALLSITES_BASIS[allSitesBasis]} 연도가 들어간 사업지가 없습니다. 엑셀의 '${allSitesBasis === "zone" ? "구역지정연도" : "시공사선정예정연도"}' 칸을 채워 올리면 연도별로 볼 수 있어요.</p>` : ""}
+    <div class="as-chips" ${!hasYears ? 'style="display:none"' : ""}>
+      ${chips.map(([k, label]) => `<button data-year="${k}" class="${allSitesYear === k ? "on" : ""}">
+        ${/^\d+$/.test(k) ? `<i style="background:${asYearColor(Number(k))}"></i>` : ""}${esc(label)} <em>${cnt(k)}</em></button>`).join("")}
+    </div>
+    <div class="as-legend">
+      <span>점 색깔 = 진행단계</span>
+      <span><i class="ours"></i>우리 현장(굵은 테두리)</span>
+    </div>` : `<p class="as-empty">아직 등록된 전체사업지 목록이 없습니다.${isAdmin ? "<br>아래 <b>양식 받기</b>로 엑셀을 채워 <b>엑셀 올리기</b>를 눌러 주세요." : "<br>관리자가 목록을 올리면 표시됩니다."}</p>`}
+    ${missing.length ? `<p class="as-warn" title="${esc(missing.join(", "))}">위치를 찾지 못한 사업지 ${missing.length}곳 (마우스를 올리면 이름이 보입니다. 엑셀에 주소나 위도·경도를 넣어 다시 올려 주세요)</p>` : ""}
+    <div class="as-foot">
+      ${upd ? `<span>목록 갱신 ${esc(upd)}</span>` : "<span></span>"}
+      ${isAdmin ? `<span class="as-admin">
+        <button class="as-tpl">양식 받기</button>
+        <button class="as-up">엑셀 올리기</button>
+        <input type="file" class="as-file" accept=".xlsx,.xls" hidden>
+      </span>` : ""}
+    </div>
+    <div class="as-ver">전체사업지 버전 ${ALLSITES_VERSION}</div>
+  `;
+
+  panel.querySelector(".as-x").addEventListener("click", toggleAllSites);
+  panel.querySelectorAll("[data-basis]").forEach(b => b.addEventListener("click", () => {
+    allSitesBasis = b.dataset.basis; allSitesYear = "all";
+    renderAllSitesPanel(); renderAllSitesMarkers(true);
+  }));
+  panel.querySelectorAll("[data-stage]").forEach(b => b.addEventListener("click", () => {
+    allSitesStage = b.dataset.stage;
+    renderAllSitesPanel(); renderAllSitesMarkers(true);
+  }));
+  panel.querySelectorAll("[data-year]").forEach(b => b.addEventListener("click", () => {
+    allSitesYear = b.dataset.year;
+    renderAllSitesPanel(); renderAllSitesMarkers(true);
+  }));
+  panel.querySelector(".as-tpl")?.addEventListener("click", downloadAllSitesTemplate);
+  const file = panel.querySelector(".as-file");
+  panel.querySelector(".as-up")?.addEventListener("click", () => file.click());
+  file?.addEventListener("change", e => { const f = e.target.files[0]; e.target.value = ""; if (f) uploadAllSitesExcel(f); });
+}
+
+// ---- 지도 표시 ----
+function asClearLayer() {
+  allSitesLayer.forEach(o => o.setMap(null));
+  allSitesLayer = [];
+  if (allSitesPopup) { allSitesPopup.setMap(null); allSitesPopup = null; }
+}
+
+function renderAllSitesMarkers(fit) {
+  if (typeof map === "undefined" || !map) return;
+  asClearLayer();
+  const ours = new Set((typeof sites !== "undefined" ? sites : []).map(s => asNorm(s.name)));
+  const list = asFiltered();
+  const bounds = new kakao.maps.LatLngBounds();
+
+  list.forEach(s => {
+    const pos = new kakao.maps.LatLng(s.lat, s.lng);
+    bounds.extend(pos);
+    const y = asYearOf(s);
+    const el = document.createElement("div");
+    el.className = "as-pin" + (ours.has(asNorm(s.name)) ? " ours" : "");
+    el.innerHTML = `<i style="background:${asStageColor(s.stage)}"></i><span>${esc(s.name)}${y ? ` <em>${String(y).slice(2)}년</em>` : ""}</span>`;
+    el.addEventListener("click", ev => { ev.stopPropagation(); showAllSitePopup(s, pos); });
+    const ov = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0, yAnchor: 0.5, zIndex: 1 });
+    ov.setMap(map);
+    allSitesLayer.push(ov);
+  });
+  asUpdateLabelZoom();
+  if (fit && list.length) map.setBounds(bounds, 40, 40, 40, 40);
+}
+
+// 멀리서 볼 때는 점만, 가까이(레벨 7 이하)에서는 이름까지
+function asUpdateLabelZoom() {
+  if (!map) return;
+  document.body.classList.toggle("as-zoom-far", map.getLevel() > 7);
+}
+(function waitMapForZoom() {
+  if (typeof map !== "undefined" && map && kakao?.maps?.event) {
+    kakao.maps.event.addListener(map, "zoom_changed", asUpdateLabelZoom);
+  } else setTimeout(waitMapForZoom, 800);
+})();
+
+function showAllSitePopup(s, pos) {
+  if (allSitesPopup) allSitesPopup.setMap(null);
+  const row = (k, v) => v ? `<tr><th>${k}</th><td>${esc(v)}</td></tr>` : "";
+  const el = document.createElement("div");
+  el.className = "as-pop";
+  el.innerHTML = `
+    <div class="as-pop-head"><b>${esc(s.name)}</b><button>✕</button></div>
+    <table>
+      ${row("위치", [s.province, s.district, s.dong].filter(Boolean).join(" "))}
+      ${row("사업유형", s.bizType)}
+      ${row("진행단계", s.stage)}
+      ${row("구역지정", s.zoneYearText || (s.zoneYear ? s.zoneYear + "년" : ""))}
+      ${row("시공사선정", s.orderYearText || (s.orderYear ? s.orderYear + "년" : ""))}
+      ${row("선정시공사", s.builder)}
+      ${row("세대수", s.units)}
+      ${row("주소", s.address)}
+      ${row("비고", s.note)}
+    </table>`;
+  el.querySelector("button").addEventListener("click", () => { allSitesPopup.setMap(null); allSitesPopup = null; });
+  allSitesPopup = new kakao.maps.CustomOverlay({ position: pos, content: el, xAnchor: 0.5, yAnchor: 1.12, zIndex: 50 });
+  allSitesPopup.setMap(map);
+}
+
+// ---- 엑셀 양식 / 올리기 ----
+function downloadAllSitesTemplate() {
+  const head = ALLSITES_COLUMNS.map(c => c[1]);
+  const sample = ["예시) 홍길동1구역", "서울특별시", "성북구", "길동", "재개발", "조합설립인가", "2024", "2027 상반기", "", "1200", "서울 성북구 길동 123", "", "", "예시 행은 지우고 쓰세요"];
+  const ws = XLSX.utils.aoa_to_sheet([head, sample]);
+  ws["!cols"] = head.map(h => ({ wch: Math.max(10, h.length * 2) }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "전체사업지");
+  XLSX.writeFile(wb, "전체사업지_양식.xlsx");
+}
+
+async function uploadAllSitesExcel(file) {
+  if (!isAdmin) return;
+  let rows;
+  try {
+    const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: "" });
+  } catch (e) { alert("엑셀을 읽지 못했습니다: " + e.message); return; }
+
+  const list = rows.map(r => {
+    const s = {};
+    ALLSITES_COLUMNS.forEach(([k, label]) => { s[k] = String(r[label] ?? "").trim(); });
+    if (!s.name || s.name.startsWith("예시)")) return null;
+    s.zoneYear = asParseYear(r["구역지정연도"]);
+    s.orderYear = asParseYear(r["시공사선정예정연도"]);
+    const la = parseFloat(s.lat), ln = parseFloat(s.lng);
+    s.lat = isFinite(la) ? la : null; s.lng = isFinite(ln) ? ln : null;
+    return s;
+  }).filter(Boolean);
+
+  if (!list.length) { alert("읽을 사업지가 없습니다. 첫 줄 머리글이 양식과 같은지 확인해 주세요.\n(필수: 사업지명)"); return; }
+  if (!confirm(`${list.length}곳을 읽었습니다. 기존 전체사업지 목록을 이 엑셀로 바꿀까요?\n(우리 현장 데이터는 바뀌지 않습니다)`)) return;
+
+  const panel = document.getElementById("allSitesPanel");
+  const status = document.createElement("div");
+  status.className = "as-progress";
+  panel?.appendChild(status);
+
+  // 위치 찾기: ① 이전 목록에 같은 이름+주소가 있으면 재사용 ② 주소 검색 ③ '시군구 사업지명' 장소 검색
+  const prev = new Map(allSites.filter(s => s.lat != null).map(s => [s.name + "|" + s.address, s]));
+  const geocoder = new kakao.maps.services.Geocoder();
+  const places = new kakao.maps.services.Places();
+  const addrSearch = q => new Promise(res => geocoder.addressSearch(q, (r, st) => res(st === kakao.maps.services.Status.OK ? r[0] : null)));
+  const kwSearch = q => new Promise(res => places.keywordSearch(q, (r, st) => res(st === kakao.maps.services.Status.OK ? r[0] : null)));
+  const missing = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    status.textContent = `위치 찾는 중… ${i + 1} / ${list.length}`;
+    if (s.lat != null && s.lng != null) continue;
+    const p = prev.get(s.name + "|" + s.address);
+    if (p) { s.lat = p.lat; s.lng = p.lng; continue; }
+    let hit = null;
+    if (s.address) hit = await addrSearch(s.address);
+    const bare = s.name.replace(/\(.*?\)/g, "").trim();
+    const inner = (s.name.match(/\((.*?)\)/) || [])[1];
+    if (!hit && !/^[\d\-\s]+$/.test(bare)) hit = await kwSearch([s.district, bare].filter(Boolean).join(" "));
+    if (!hit && inner) hit = await kwSearch([s.district, inner].filter(Boolean).join(" "));
+    if (!hit && s.dong) hit = await addrSearch([s.province, s.district, s.dong].filter(Boolean).join(" "));
+    if (hit) { s.lat = Number(hit.y); s.lng = Number(hit.x); s.approx = !s.address; }
+    else missing.push(s.name);
+    await new Promise(r => setTimeout(r, 120));   // 카카오 검색 과부하 방지
+  }
+
+  allSites = list;
+  allSitesMeta = { updatedAt: new Date().toISOString(), total: list.length, missing };
+  status.textContent = "저장 중…";
+  try { await saveAllSites(); }
+  catch (e) { alert("저장 실패: " + e.message); status.remove(); return; }
+  status.remove();
+  _allSitesLoaded = true;
+  renderAllSitesPanel();
+  renderAllSitesMarkers(true);
+  alert(`전체사업지 ${list.length}곳 저장 완료` + (missing.length ? `\n위치를 찾지 못한 곳 ${missing.length}곳: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? " …" : ""}` : ""));
+}
+
+// ---- 스타일 ----
+function asInjectStyle() {
+  if (document.getElementById("allsites-style")) return;
+  const st = document.createElement("style");
+  st.id = "allsites-style";
+  st.textContent = `
+    .region-btn.allsites-btn{margin-left:4px;border-color:#fecaca;color:#b91c1c;}
+    .region-btn.allsites-btn.active{background:#b91c1c;color:#fff;}
+    .as-panel{position:absolute;left:16px;bottom:16px;z-index:25;width:330px;max-height:calc(100% - 32px);overflow:auto;
+      background:#fff;border-radius:10px;box-shadow:var(--shadow);padding:12px 14px;font-size:12px;color:var(--navy-950);}
+    .as-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;}
+    .as-head b{font-size:14px;}
+    .as-count{flex:1;color:var(--slate-500);font-size:11.5px;}
+    .as-x{border:none;background:none;cursor:pointer;color:var(--slate-500);font-size:13px;}
+    .as-row{display:flex;align-items:center;gap:8px;margin-bottom:8px;}
+    .as-lbl{font-size:11px;color:var(--slate-500);font-weight:700;white-space:nowrap;}
+    .as-seg{display:flex;border:1px solid var(--slate-300);border-radius:6px;overflow:hidden;}
+    .as-seg button{border:none;background:#fff;padding:5px 10px;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit;color:var(--navy-950);}
+    .as-seg button.on{background:var(--navy-900);color:#fff;}
+    .as-chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;}
+    .as-chips button{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--slate-300);background:#fff;border-radius:999px;
+      padding:4px 9px;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit;color:var(--navy-950);}
+    .as-chips button.on{border-color:var(--navy-900);background:var(--navy-900);color:#fff;}
+    .as-chips em{font-style:normal;font-weight:600;opacity:.7;}
+    .as-chips i,.as-legend i{display:inline-block;width:9px;height:9px;border-radius:50%;}
+    .as-legend{display:flex;flex-wrap:wrap;gap:8px;font-size:10.5px;color:var(--slate-500);margin-bottom:6px;}
+    .as-legend span{display:inline-flex;align-items:center;gap:3px;}
+    .as-legend i.ours{background:#fff;border:2px solid #1e293b;}
+    .as-hint{color:var(--slate-500);background:#f8fafc;border-radius:6px;padding:6px 8px;margin:0 0 8px;line-height:1.5;}
+    .as-empty{color:var(--slate-500);line-height:1.6;margin:4px 0 8px;}
+    .as-warn{color:#b45309;background:#fffbeb;border-radius:6px;padding:6px 8px;margin:6px 0;line-height:1.5;cursor:help;}
+    .as-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;color:var(--slate-500);font-size:11px;}
+    .as-admin{display:flex;gap:5px;}
+    .as-admin button{border:1px solid var(--slate-300);background:#fff;border-radius:6px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;}
+    .as-admin .as-up{background:var(--navy-900);color:#fff;border-color:var(--navy-900);}
+    .as-progress{margin-top:8px;padding:6px 8px;background:#eef3ff;border-radius:6px;color:var(--accent);font-weight:700;}
+    .as-ver{margin-top:6px;font-size:10px;color:var(--slate-300);text-align:right;}
+    .as-pin{display:flex;align-items:center;gap:4px;cursor:pointer;transform:translateX(-5px);}
+    .as-pin i{width:10px;height:10px;border-radius:50%;border:1.5px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.25);flex:0 0 auto;}
+    .as-pin.ours i{width:12px;height:12px;border:2.5px solid #1e293b;}
+    .as-pin span{background:rgba(255,255,255,.92);border:1px solid var(--slate-300);border-radius:4px;padding:1px 5px;font-size:11px;
+      font-weight:700;color:var(--navy-950);white-space:nowrap;}
+    .as-pin span em{font-style:normal;color:var(--slate-500);font-weight:600;}
+    .as-pin:hover{z-index:10;}
+    body.as-zoom-far .as-pin span{display:none;}
+    body.as-zoom-far .as-pin:hover span{display:inline;}
+    .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
+    .as-pop-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;}
+    .as-pop-head b{font-size:13.5px;color:var(--navy-950);}
+    .as-pop-head button{border:none;background:none;cursor:pointer;color:var(--slate-500);}
+    .as-pop table{border-collapse:collapse;width:100%;}
+    .as-pop th{text-align:left;color:var(--slate-500);font-weight:600;padding:3px 8px 3px 0;white-space:nowrap;vertical-align:top;}
+    .as-pop td{padding:3px 0;color:#1e293b;word-break:keep-all;}
+  `;
+  document.head.appendChild(st);
+}
