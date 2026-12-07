@@ -7,7 +7,7 @@
      위치(위도·경도)가 없으면 주소 → 사업지명 검색 순으로 카카오 지도에서 자동으로 찾는다.
    app.js의 전역(map, sites, isAdmin, esc, db, renderRegionButtons)을 사용하므로 app.js 뒤에 로드한다.
    ========================================================= */
-const ALLSITES_VERSION = "2026-12-07 v4";
+const ALLSITES_VERSION = "2026-12-07 v6";
 const ALLSITES_START_YEAR = 2027;   // '2027년부터' 기본 보기 시작 연도
 
 // 엑셀 양식 머리글 (이 이름 그대로 읽는다)
@@ -200,7 +200,7 @@ function renderAllSitesPanel() {
     <div class="as-legend">
       <span>점 색깔 = 진행단계</span>
       <span><i class="ours"></i>우리 현장(굵은 테두리)</span>
-      <span>확대하면 구역도·이름표가 보여요 (구역도는 서울만)</span>
+      <span>확대하면 구역도·이름표가 보여요</span>
     </div>` : `<p class="as-empty">아직 등록된 전체사업지 목록이 없습니다.${isAdmin ? "<br>아래 <b>양식 받기</b>로 엑셀을 채워 <b>엑셀 올리기</b>를 눌러 주세요." : "<br>관리자가 목록을 올리면 표시됩니다."}</p>`}
     ${missing.length ? `<p class="as-warn" title="${esc(missing.join(", "))}">위치를 찾지 못한 사업지 ${missing.length}곳 (마우스를 올리면 이름이 보입니다. 엑셀에 주소나 위도·경도를 넣어 다시 올려 주세요)</p>` : ""}
     <div class="as-foot">
@@ -239,29 +239,36 @@ function asClearLayer() {
   allSitesLayer = [];
   _asPolys.forEach(p => p.setMap(null));
   _asPolys = [];
+  _asClusters.forEach(c => c.setMap(null));
+  _asClusters = [];
   if (allSitesPopup) { allSitesPopup.setMap(null); allSitesPopup = null; }
 }
 
-// ---- 서울 정비구역 경계(seoul-zones.geojson)에서 사업지 위치가 들어가는 구역 찾기 ----
+// ---- 정비구역 경계에서 사업지 위치가 들어가는 구역 찾기 ----
+//  zones-sgi.geojson : 국토부 정비구역·재정비촉진지구 (서울·경기·인천, 2026.11 기준)
+//  seoul-zones.geojson : 기존 서울 정비구역 (빠진 곳 보완용)
 let _asZones = null, _asZonesPromise = null;
 function asLoadZones() {
   if (_asZones) return Promise.resolve(_asZones);
   if (_asZonesPromise) return _asZonesPromise;
-  _asZonesPromise = fetch("seoul-zones.geojson").then(r => r.json()).then(gj => {
-    _asZones = [];
-    (gj.features || []).forEach(f => {
-      const g = f.geometry || {};
-      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
-      polys.forEach(poly => {
-        const ring = poly[0] || [];
-        if (ring.length < 3) return;
-        let a = 180, b = 90, c = -180, d = -90;
-        ring.forEach(([x, y]) => { if (x < a) a = x; if (x > c) c = x; if (y < b) b = y; if (y > d) d = y; });
-        _asZones.push({ ring, box: [a, b, c, d], area: Number(f.properties?.area_m2) || (c - a) * (d - b) * 1e10 });
-      });
+  const addFeatures = gj => (gj.features || []).forEach(f => {
+    const g = f.geometry || {};
+    const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+    const total = Number(f.properties?.a ?? f.properties?.area_m2) || 0;
+    polys.forEach(poly => {
+      const ring = poly[0] || [];
+      if (ring.length < 3) return;
+      let a = 180, b = 90, c = -180, d = -90;
+      ring.forEach(([x, y]) => { if (x < a) a = x; if (x > c) c = x; if (y < b) b = y; if (y > d) d = y; });
+      _asZones.push({ ring, box: [a, b, c, d], area: total || (c - a) * (d - b) * 1e10 });
     });
+  });
+  const get = url => fetch(url).then(r => r.ok ? r.json() : { features: [] }).catch(() => ({ features: [] }));
+  _asZonesPromise = Promise.all([get("zones-sgi.geojson"), get("seoul-zones.geojson")]).then(([a, b]) => {
+    _asZones = [];
+    addFeatures(a); addFeatures(b);
     return _asZones;
-  }).catch(e => { console.warn("정비구역 경계 불러오기 실패", e); _asZones = []; return _asZones; });
+  });
   return _asZonesPromise;
 }
 function asInRing(x, y, ring) {
@@ -286,13 +293,22 @@ function asFindZone(lat, lng) {
 }
 
 let _asPolys = [];   // 구역도 (가까이 볼 때만 표시)
+let _asClusters = [];   // 구·시별 개수 표시 (멀리 볼 때만 표시)
+
+// '수원영통구' → '영통구'처럼 화면에 보일 구·시 이름
+function asGroupName(s) {
+  const d = String(s.district || "").trim();
+  if (!d) return s.province || "기타";
+  const m = d.match(/^(수원|성남|고양|용인|안양|안산|부천|청주|천안|전주|포항|창원)(.+구)$/);
+  return m ? m[2] : d;
+}
 async function renderAllSitesMarkers(fit) {
   if (typeof map === "undefined" || !map) return;
   asClearLayer();
   const ours = new Set((typeof sites !== "undefined" ? sites : []).map(s => asNorm(s.name)));
   const list = asFiltered();
   const bounds = new kakao.maps.LatLngBounds();
-  if (list.some(s => s.province === "서울특별시")) await asLoadZones();
+  await asLoadZones();
   if (!allSitesOn) return;
 
   list.forEach(s => {
@@ -303,7 +319,7 @@ async function renderAllSitesMarkers(fit) {
     const isOurs = ours.has(asNorm(s.name));
 
     // 구역도
-    const zone = s.province === "서울특별시" ? asFindZone(s.lat, s.lng) : null;
+    const zone = asFindZone(s.lat, s.lng);
     if (zone) {
       const poly = new kakao.maps.Polygon({
         path: zone.ring.map(([x, yy]) => new kakao.maps.LatLng(yy, x)),
@@ -324,16 +340,41 @@ async function renderAllSitesMarkers(fit) {
     ov.setMap(map);
     allSitesLayer.push(ov);
   });
+  // 구·시별 개수 상자
+  const groups = {};
+  list.forEach(s => {
+    const k = (s.province || "") + "|" + asGroupName(s);
+    (groups[k] = groups[k] || { name: asGroupName(s), items: [] }).items.push(s);
+  });
+  Object.values(groups).forEach(g => {
+    const lat = g.items.reduce((t, s) => t + s.lat, 0) / g.items.length;
+    const lng = g.items.reduce((t, s) => t + s.lng, 0) / g.items.length;
+    const el = document.createElement("div");
+    el.className = "as-cluster";
+    el.innerHTML = `<b>${esc(g.name)}</b><span>${g.items.length}</span>`;
+    el.addEventListener("click", ev => {
+      ev.stopPropagation();
+      const bb = new kakao.maps.LatLngBounds();
+      g.items.forEach(s => bb.extend(new kakao.maps.LatLng(s.lat, s.lng)));
+      map.setBounds(bb, 60, 60, 60, 60);
+      if (map.getLevel() > 8) map.setLevel(8);
+    });
+    _asClusters.push(new kakao.maps.CustomOverlay({ position: new kakao.maps.LatLng(lat, lng), content: el, xAnchor: 0.5, yAnchor: 0.5, zIndex: 5 }));
+  });
+
   asUpdateLabelZoom();
   if (fit && list.length) map.setBounds(bounds, 40, 40, 40, 40);
 }
 
-// 멀리서 볼 때는 점만, 가까이(레벨 6 이하)에서는 구역도와 이름표
+// 확대 정도에 따라: 가까이(레벨 6 이하) 구역도+이름표 / 중간(7~8) 점 / 멀리(9 이상) 구·시별 개수
 function asUpdateLabelZoom() {
   if (typeof map === "undefined" || !map) return;
-  const far = map.getLevel() > 6;
+  const lv = map.getLevel();
+  const far = lv > 6, cluster = lv >= 9;
   document.body.classList.toggle("as-zoom-far", far);
+  document.body.classList.toggle("as-zoom-cluster", cluster && allSitesOn);
   _asPolys.forEach(p => p.setMap(!far && allSitesOn ? map : null));
+  _asClusters.forEach(c => c.setMap(cluster && allSitesOn ? map : null));
 }
 (function waitMapForZoom() {
   if (typeof map !== "undefined" && map && kakao?.maps?.event) {
@@ -490,6 +531,12 @@ function asInjectStyle() {
     body.as-zoom-far .as-pin > i{display:block;}
     body.as-zoom-far .as-pin .as-tag{display:none;position:absolute;bottom:14px;}
     body.as-zoom-far .as-pin:hover .as-tag{display:flex;}
+    body.as-zoom-cluster .as-pin{display:none;}
+    .as-cluster{display:flex;flex-direction:column;align-items:center;border-radius:6px;overflow:hidden;cursor:pointer;
+      box-shadow:0 2px 6px rgba(0,0,0,.3);font-family:inherit;min-width:44px;}
+    .as-cluster b{background:#fff;color:#111827;font-size:12px;font-weight:700;padding:3px 8px;white-space:nowrap;width:100%;text-align:center;box-sizing:border-box;}
+    .as-cluster span{background:#1f2937;color:#fff;font-size:13px;font-weight:800;padding:2px 8px;width:100%;text-align:center;box-sizing:border-box;}
+    .as-cluster:hover{transform:scale(1.06);}
     .as-pop{background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:10px 12px;min-width:240px;max-width:300px;font-size:12px;}
     .as-pop-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;}
     .as-pop-head b{font-size:13.5px;color:var(--navy-950);}
